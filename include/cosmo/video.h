@@ -9,6 +9,7 @@
 #include <stdint.h>
 
 extern volatile int dos_ega_dirty;
+extern volatile int dos_hud_dirty;
 extern volatile int dos_backdrop_dirty;
 
 bool video_init(const char *title, int scale, bool widescreen);
@@ -18,6 +19,7 @@ void video_present(void);
 
 void dos_video_idle(void);
 void dos_video_drop_motion(void);
+void dos_video_on_active_world_write(void);
 void dos_video_enable_diag(void);
 void dos_video_sync_palette_entry(uint8_t index, uint8_t color_value);
 void dos_video_sync_all_palette(void);
@@ -28,6 +30,10 @@ void video_capture_motion_frame(uint16_t scroll_x, uint16_t scroll_y,
                                 bool backdrop_x, bool backdrop_y, unsigned frame_ticks);
 
 uint8_t *video_preview_mask_row(unsigned page, unsigned y);
+void video_preview_lighten(unsigned page, unsigned x, unsigned y, uint8_t bits);
+void video_preview_additive(unsigned page, unsigned x, unsigned y,
+                            uint8_t p0, uint8_t p1, uint8_t p2, uint8_t p3);
+void video_preview_clear_lighten(unsigned page, unsigned x, unsigned y, uint8_t bits);
 void video_preview_begin_player(unsigned page);
 bool video_preview_player_begin(unsigned page, int x, int y, bool in_front);
 void video_preview_player_track(unsigned page, int x, int y);

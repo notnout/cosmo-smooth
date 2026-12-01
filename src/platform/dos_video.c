@@ -51,6 +51,7 @@ static inline uint64_t u64min(uint64_t a, uint64_t b) { return a < b ? a : b; }
 static inline int iround(double v) { return (int)(v >= 0.0 ? floor(v + 0.5) : ceil(v - 0.5)); }
 
 volatile int dos_ega_dirty = 1;
+volatile int dos_hud_dirty = 0;
 volatile int dos_backdrop_dirty = 1;
 static bool vga_active = false;
 static bool smooth_enabled = true;
@@ -130,6 +131,14 @@ static uint8_t preview_page_mask[2][FB_H][PREVIEW_MASK_STRIDE];
 static uint8_t preview_mask_buf[2][FB_H][PREVIEW_MASK_STRIDE];
 static uint8_t (*preview_previous_mask)[PREVIEW_MASK_STRIDE] = preview_mask_buf[0];
 static uint8_t (*preview_current_mask)[PREVIEW_MASK_STRIDE] = preview_mask_buf[1];
+/* Translucent / spotlight / additive-masked EGA plane OR masks (planes 0..3). */
+static uint8_t preview_lighten_page[2][4][MOTION_WORLD_ROWS][OCC_STRIDE];
+static uint8_t preview_lighten_buf[2][4][MOTION_WORLD_ROWS][OCC_STRIDE];
+static uint8_t (*preview_previous_lighten)[MOTION_WORLD_ROWS][OCC_STRIDE] = preview_lighten_buf[0];
+static uint8_t (*preview_current_lighten)[MOTION_WORLD_ROWS][OCC_STRIDE] = preview_lighten_buf[1];
+static uint8_t preview_lighten_page_planes[2];
+static uint8_t preview_previous_lighten_planes = 0;
+static uint8_t preview_current_lighten_planes = 0;
 static uint8_t preview_backdrop[PREVIEW_BACKDROP_H][PREVIEW_BACKDROP_W];
 static bool preview_backdrop_x = false;
 static bool preview_backdrop_y = false;
@@ -215,17 +224,19 @@ void dos_video_sync_all_palette(void)
     }
 }
 
-static void render_ega_indexed(uint8_t *out)
+static void render_ega_rows(uint8_t *out, unsigned y0, unsigned y1)
 {
     const uint32_t base = ega.display_start;
+    const uint32_t start_byte = y0 * 40u;
+    const uint32_t end_byte = y1 * 40u;
     const uint8_t *p0 = ega.vram[0] + base;
     const uint8_t *p1 = ega.vram[1] + base;
     const uint8_t *p2 = ega.vram[2] + base;
     const uint8_t *p3 = ega.vram[3] + base;
-    uint32_t *dst32 = (uint32_t *)out;
+    uint32_t *dst32 = (uint32_t *)(out + y0 * FB_W);
     uint32_t i;
 
-    for (i = 0; i < EGA_PAGE_BYTES; ++i) {
+    for (i = start_byte; i < end_byte; ++i) {
         uint8_t b0 = p0[i];
         uint8_t b1 = p1[i];
         uint8_t b2 = p2[i];
@@ -236,6 +247,11 @@ static void render_ega_indexed(uint8_t *out)
                    (ega_lut_hi[b2] << 2) | (ega_lut_hi[b3] << 3);
         dst32 += 2;
     }
+}
+
+static void render_ega_indexed(uint8_t *out)
+{
+    render_ega_rows(out, 0, FB_H);
 }
 
 static void capture_preview_backdrop(void)
@@ -364,6 +380,57 @@ uint8_t *video_preview_mask_row(unsigned page, unsigned y)
     return preview_page_mask[page][y];
 }
 
+void video_preview_lighten(unsigned page, unsigned x, unsigned y, uint8_t bits)
+{
+    if (!smooth_enabled || !bits || page >= 2 || x >= OCC_STRIDE ||
+        y < MOTION_WORLD_TOP || y >= MOTION_WORLD_BOTTOM) return;
+    preview_lighten_page[page][3][y - MOTION_WORLD_TOP][x] |= bits;
+    preview_lighten_page_planes[page] |= 0x08u;
+}
+
+void video_preview_additive(unsigned page, unsigned x, unsigned y,
+                            uint8_t p0, uint8_t p1, uint8_t p2, uint8_t p3)
+{
+    unsigned ry;
+    if (!smooth_enabled || page >= 2 || x >= OCC_STRIDE ||
+        y < MOTION_WORLD_TOP || y >= MOTION_WORLD_BOTTOM) return;
+    ry = y - MOTION_WORLD_TOP;
+    if (p0) { preview_lighten_page[page][0][ry][x] |= p0; preview_lighten_page_planes[page] |= 0x01u; }
+    if (p1) { preview_lighten_page[page][1][ry][x] |= p1; preview_lighten_page_planes[page] |= 0x02u; }
+    if (p2) { preview_lighten_page[page][2][ry][x] |= p2; preview_lighten_page_planes[page] |= 0x04u; }
+    if (p3) { preview_lighten_page[page][3][ry][x] |= p3; preview_lighten_page_planes[page] |= 0x08u; }
+}
+
+void video_preview_clear_lighten(unsigned page, unsigned x, unsigned y, uint8_t bits)
+{
+    uint8_t planes, keep;
+    unsigned ry;
+    if (!smooth_enabled || !bits || page >= 2 ||
+        x >= OCC_STRIDE || y < MOTION_WORLD_TOP || y >= MOTION_WORLD_BOTTOM) return;
+    planes = preview_lighten_page_planes[page];
+    if (!planes) return;
+    ry = y - MOTION_WORLD_TOP;
+    keep = (uint8_t)~bits;
+    if (planes & 0x01u) preview_lighten_page[page][0][ry][x] &= keep;
+    if (planes & 0x02u) preview_lighten_page[page][1][ry][x] &= keep;
+    if (planes & 0x04u) preview_lighten_page[page][2][ry][x] &= keep;
+    if (planes & 0x08u) preview_lighten_page[page][3][ry][x] &= keep;
+}
+
+static void clear_lighten_page(unsigned page)
+{
+    uint8_t planes = preview_lighten_page_planes[page];
+    unsigned p;
+    if (!planes) return;
+    for (p = 0; p < 4u; ++p) {
+        if (planes & (1u << p)) {
+            memset(preview_lighten_page[page][p], 0,
+                   sizeof preview_lighten_page[page][p]);
+        }
+    }
+    preview_lighten_page_planes[page] = 0;
+}
+
 void video_preview_begin_player(unsigned page)
 {
     if (!smooth_enabled || page >= 2) return;
@@ -372,6 +439,7 @@ void video_preview_begin_player(unsigned page)
     preview_star_pages[page].count = 0;
     memset(preview_star_terrain[page][MOTION_WORLD_TOP], 0,
            (size_t)MOTION_WORLD_ROWS * OCC_STRIDE);
+    clear_lighten_page(page);
 }
 
 bool video_preview_player_begin(unsigned page, int x, int y, bool in_front)
@@ -411,16 +479,18 @@ static void preview_sprite_tile(preview_sprite *sprite, const uint8_t *pixels,
     for (row = 0; row < 8; ++row) {
         const uint8_t *tile = pixels + row * 5;
         uint8_t mask = tile[0];
+        uint8_t color_any = (uint8_t)(tile[1] | tile[2] | tile[3] | tile[4]);
         uint8_t *dst_row;
         int pixel_y;
-        if (mask == 0xFF) continue;
+        if (mask == 0xFF && (white || color_any == 0)) continue;
         pixel_y = base_y + (int)row;
         dst_row = sprite->pixels[pixel_y];
         for (column = 0; column < 8; ++column) {
             unsigned bit = 0x80u >> column;
             unsigned color;
             int pixel_x;
-            if (mask & bit) continue;
+            bool additive = (mask & bit) != 0;
+            if (additive && (white || !(color_any & bit))) continue;
             if (white) {
                 color = 15;
             } else {
@@ -431,7 +501,7 @@ static void preview_sprite_tile(preview_sprite *sprite, const uint8_t *pixels,
                 if (tile[4] & bit) color |= 8u;
             }
             pixel_x = base_x + (int)column;
-            dst_row[pixel_x] = (uint8_t)(color + 1);
+            dst_row[pixel_x] = additive ? (uint8_t)(0x80u | color) : (uint8_t)(color + 1u);
             if (sprite->right == 0 || pixel_x < sprite->left) sprite->left = pixel_x;
             if (pixel_x >= sprite->right) sprite->right = pixel_x + 1;
             if (sprite->bottom == 0 || pixel_y < sprite->top) sprite->top = pixel_y;
@@ -640,6 +710,12 @@ static void render_pixel_camera(uint8_t *out, int delta_x, int delta_y, double a
     }
 }
 
+static inline void apply_preview_pixel(uint8_t *dst, unsigned color)
+{
+    if (color & 0x80u) *dst = (uint8_t)(*dst | (color & 0x0Fu));
+    else *dst = (uint8_t)(color - 1u);
+}
+
 static void render_blast_rings(uint8_t *out, const preview_sprite *sprite,
                                const preview_sprite *previous, double alpha,
                                int shift_x, int shift_y, int camera_x, int camera_y)
@@ -699,7 +775,7 @@ static void render_blast_rings(uint8_t *out, const preview_sprite *sprite,
             if (mx >= 8 && mx < FB_W - 8 && my >= MOTION_WORLD_TOP &&
                 my < MOTION_WORLD_BOTTOM &&
                 (sprite->occlusion[my][mx >> 3] & (0x80u >> (mx & 7)))) continue;
-            out[y * FB_W + x] = (uint8_t)(color - 1);
+            apply_preview_pixel(&out[y * FB_W + x], color);
         }
     }
 }
@@ -764,12 +840,12 @@ static void render_preview_sprite(uint8_t *out, const preview_sprite *sprite,
                     if (mask_x >= 8 && mask_x < FB_W - 8 &&
                         (occ_row[mask_x >> 3] & (0x80u >> (mask_x & 7))))
                         continue;
-                    dst_row[x] = (uint8_t)(color - 1);
+                    apply_preview_pixel(&dst_row[x], color);
                 }
             } else {
                 for (x = first_x; x < end_x; ++x) {
                     unsigned color = src_row[x - player_x];
-                    if (color) dst_row[x] = (uint8_t)(color - 1);
+                    if (color) apply_preview_pixel(&dst_row[x], color);
                 }
             }
         }
@@ -824,7 +900,7 @@ static void render_preview_sprite(uint8_t *out, const preview_sprite *sprite,
                             (occ_row[mask_x >> 3] & (0x80u >> (mask_x & 7))))
                             continue;
                     }
-                    dst_row[x] = (uint8_t)(color - 1);
+                    apply_preview_pixel(&dst_row[x], color);
                 }
             }
         }
@@ -867,9 +943,176 @@ static void render_preview_overlay(uint8_t *out)
         uint8_t *dst_row = out + y * FB_W;
         for (x = ov->left; x < ov->right; ++x) {
             unsigned color = src_row[x];
-            if (color) dst_row[x] = (uint8_t)(color - 1);
+            if (color) apply_preview_pixel(&dst_row[x], color);
         }
     }
+}
+
+static inline void apply_lighten_span(uint8_t *dest, int x0, int x1, int src_x_offset,
+                                      const uint8_t *lighten_row, uint8_t or_val)
+{
+    int x;
+    for (x = x0; x < x1; ++x) {
+        int sx = x + src_x_offset;
+        if (lighten_row[sx >> 3] & (0x80u >> (sx & 7))) {
+            dest[x] |= or_val;
+        }
+    }
+}
+
+static void render_preview_lighten(uint8_t *out, int delta_x, int delta_y, double alpha)
+{
+    const int left = 8;
+    const int right = FB_W - 8;
+    const int shift_x = iround((1.0 - alpha) * delta_x);
+    const int shift_y = iround((1.0 - alpha) * delta_y);
+    uint8_t all_planes = (uint8_t)(preview_current_lighten_planes | preview_previous_lighten_planes);
+    int cur_x0, cur_x1, prev_x_off, prev_x0, prev_x1, y;
+    unsigned p;
+
+    if (!all_planes) return;
+
+    if (shift_x == 0 && shift_y == 0) {
+        if (!preview_current_lighten_planes) return;
+        for (p = 0; p < 4u; ++p) {
+            uint8_t or_val = (uint8_t)(1u << p);
+            if (!(preview_current_lighten_planes & or_val)) continue;
+            for (y = MOTION_WORLD_TOP; y < MOTION_WORLD_BOTTOM; ++y) {
+                const uint8_t *lrow = preview_current_lighten[p][y - MOTION_WORLD_TOP];
+                uint8_t *dest = out + y * FB_W;
+                int col;
+                for (col = 1; col < OCC_STRIDE - 1; ++col) {
+                    uint8_t bits = lrow[col];
+                    if (!bits) continue;
+                    if (bits == 0xFFu) {
+                        int px = col << 3;
+                        dest[px + 0] |= or_val; dest[px + 1] |= or_val;
+                        dest[px + 2] |= or_val; dest[px + 3] |= or_val;
+                        dest[px + 4] |= or_val; dest[px + 5] |= or_val;
+                        dest[px + 6] |= or_val; dest[px + 7] |= or_val;
+                    } else {
+                        int px = col << 3;
+                        if (bits & 0x80u) dest[px + 0] |= or_val;
+                        if (bits & 0x40u) dest[px + 1] |= or_val;
+                        if (bits & 0x20u) dest[px + 2] |= or_val;
+                        if (bits & 0x10u) dest[px + 3] |= or_val;
+                        if (bits & 0x08u) dest[px + 4] |= or_val;
+                        if (bits & 0x04u) dest[px + 5] |= or_val;
+                        if (bits & 0x02u) dest[px + 6] |= or_val;
+                        if (bits & 0x01u) dest[px + 7] |= or_val;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    cur_x0 = imax(left, left + shift_x);
+    cur_x1 = imin(right, right + shift_x);
+    prev_x_off = delta_x - shift_x;
+    prev_x0 = imax(left, left - prev_x_off);
+    prev_x1 = imin(right, right - prev_x_off);
+
+    for (p = 0; p < 4u; ++p) {
+        uint8_t or_val = (uint8_t)(1u << p);
+        bool cur_has = (preview_current_lighten_planes & or_val) != 0;
+        bool prev_has = (preview_previous_lighten_planes & or_val) != 0;
+        if (!cur_has && !prev_has) continue;
+
+        for (y = MOTION_WORLD_TOP; y < MOTION_WORLD_BOTTOM; ++y) {
+            uint8_t *dest = out + y * FB_W;
+            int sy_cur = y - shift_y;
+
+            if (sy_cur >= MOTION_WORLD_TOP && sy_cur < MOTION_WORLD_BOTTOM) {
+                int sy_prev = sy_cur + delta_y;
+                bool prev_y_ok = prev_has &&
+                                 sy_prev >= MOTION_WORLD_TOP && sy_prev < MOTION_WORLD_BOTTOM;
+
+                if (cur_x0 > left && prev_y_ok) {
+                    int s0 = imax(left, prev_x0);
+                    int s1 = imin(cur_x0, prev_x1);
+                    if (s0 < s1) {
+                        apply_lighten_span(dest, s0, s1, prev_x_off,
+                                           preview_previous_lighten[p][sy_prev - MOTION_WORLD_TOP],
+                                           or_val);
+                    }
+                }
+                if (cur_has && cur_x0 < cur_x1) {
+                    apply_lighten_span(dest, cur_x0, cur_x1, -shift_x,
+                                       preview_current_lighten[p][sy_cur - MOTION_WORLD_TOP],
+                                       or_val);
+                }
+                if (cur_x1 < right && prev_y_ok) {
+                    int s0 = imax(cur_x1, prev_x0);
+                    int s1 = imin(right, prev_x1);
+                    if (s0 < s1) {
+                        apply_lighten_span(dest, s0, s1, prev_x_off,
+                                           preview_previous_lighten[p][sy_prev - MOTION_WORLD_TOP],
+                                           or_val);
+                    }
+                }
+            } else if (prev_has) {
+                int sy_prev = sy_cur + delta_y;
+                if (sy_prev >= MOTION_WORLD_TOP && sy_prev < MOTION_WORLD_BOTTOM &&
+                    prev_x0 < prev_x1) {
+                    apply_lighten_span(dest, prev_x0, prev_x1, prev_x_off,
+                                       preview_previous_lighten[p][sy_prev - MOTION_WORLD_TOP],
+                                       or_val);
+                }
+            }
+        }
+    }
+}
+
+/*
+ * Bake smooth-composited world sprites and light beams back into the active
+ * EGA display page before direct-to-screen UI (dialogs, textboxes, pause
+ * menus) draws on top of it, so Cosmo and actors remain visible behind frames.
+ */
+static void bake_active_page_sprites(void)
+{
+    uint32_t base = ega.display_start;
+    unsigned y, col;
+
+    if (!preview_current_player->visible && preview_stars.count == 0 &&
+        !preview_current_overlay->visible) {
+        return;
+    }
+
+    render_ega_indexed(motion_output);
+    render_preview_sprites(motion_output, 0, 0, 1.0);
+    render_preview_lighten(motion_output, 0, 0, 1.0);
+    render_preview_overlay(motion_output);
+
+    for (y = MOTION_WORLD_TOP; y < MOTION_WORLD_BOTTOM; ++y) {
+        const uint8_t *src = motion_output + y * FB_W;
+        uint32_t row_off = base + y * 40u;
+        for (col = 0; col < 40u; ++col) {
+            uint8_t p0 = 0, p1 = 0, p2 = 0, p3 = 0;
+            const uint8_t *px = src + (col << 3);
+            unsigned bit;
+            for (bit = 0; bit < 8u; ++bit) {
+                uint8_t c = px[bit];
+                uint8_t m = (uint8_t)(0x80u >> bit);
+                if (c & 1u) p0 |= m;
+                if (c & 2u) p1 |= m;
+                if (c & 4u) p2 |= m;
+                if (c & 8u) p3 |= m;
+            }
+            ega.vram[0][row_off + col] = p0;
+            ega.vram[1][row_off + col] = p1;
+            ega.vram[2][row_off + col] = p2;
+            ega.vram[3][row_off + col] = p3;
+        }
+    }
+}
+
+void dos_video_on_active_world_write(void)
+{
+    if (!smooth_enabled || pause_depth || motion_frame_count == 0) return;
+    bake_active_page_sprites();
+    motion_frame_count = 0;
+    dos_ega_dirty = 1;
 }
 
 static bool render_motion_frame(uint8_t *out, uint64_t now)
@@ -880,11 +1123,17 @@ static bool render_motion_frame(uint8_t *out, uint64_t now)
 
     if (!smooth_enabled || pause_depth || motion_frame_count == 0) return false;
 
+    if (dos_hud_dirty) {
+        render_ega_rows(motion_current, MOTION_WORLD_BOTTOM, FB_H);
+        dos_hud_dirty = 0;
+    }
+
     sprite_visible = preview_current_player->visible || preview_stars.count != 0 ||
-                     preview_current_overlay->visible;
+                     preview_current_overlay->visible || preview_current_lighten_planes != 0;
     if (sprite_visible && (motion_frame_count == 1 || !motion_camera_valid)) {
         memcpy(out, motion_current, FB_PIXELS);
         render_preview_sprites(out, 0, 0, 1.0);
+        render_preview_lighten(out, 0, 0, 1.0);
         render_preview_overlay(out);
         return true;
     }
@@ -907,6 +1156,7 @@ static bool render_motion_frame(uint8_t *out, uint64_t now)
     dy = (int)motion_current_camera_y - (int)motion_previous_camera_y;
     render_pixel_camera(out, dx * 8, dy * 8, alpha);
     render_preview_sprites(out, dx, dy, alpha);
+    render_preview_lighten(out, dx * 8, dy * 8, alpha);
     render_preview_overlay(out);
     return true;
 }
@@ -960,6 +1210,10 @@ void video_set_motion_interpolation(bool enabled)
     preview_current_overlay->visible = false;
     preview_stars.count = 0;
     preview_previous_stars.count = 0;
+    preview_current_lighten_planes = 0;
+    preview_previous_lighten_planes = 0;
+    clear_lighten_page(0);
+    clear_lighten_page(1);
 }
 
 void video_pause_motion_interpolation(bool paused)
@@ -968,6 +1222,9 @@ void video_pause_motion_interpolation(bool paused)
     if (paused) ++pause_depth;
     else if (pause_depth) --pause_depth;
     if (was_paused != (pause_depth != 0)) {
+        if (pause_depth && smooth_enabled && motion_frame_count > 0) {
+            bake_active_page_sprites();
+        }
         motion_frame_count = 0;
         dos_ega_dirty = 1;
         if (pause_depth) video_present();
@@ -1001,12 +1258,15 @@ void video_capture_motion_frame(uint16_t scroll_x, uint16_t scroll_y,
         motion_previous_camera_y = scroll_y;
     }
     render_ega_indexed(motion_current);
+    dos_hud_dirty = 0;
 
     page = ega.display_start / EGA_PAGE_SIZE;
     if (page < 2) {
         uint8_t (*tmp_mask)[PREVIEW_MASK_STRIDE];
+        uint8_t (*tmp_lighten)[MOTION_WORLD_ROWS][OCC_STRIDE];
         preview_sprite *tmp_player;
         preview_sprite_list recycled;
+        unsigned p;
 
         tmp_mask = preview_previous_mask;
         preview_previous_mask = preview_current_mask;
@@ -1014,6 +1274,21 @@ void video_capture_motion_frame(uint16_t scroll_x, uint16_t scroll_y,
         memcpy(preview_current_mask[MOTION_WORLD_TOP],
                preview_page_mask[page][MOTION_WORLD_TOP],
                (size_t)MOTION_WORLD_ROWS * PREVIEW_MASK_STRIDE);
+
+        tmp_lighten = preview_previous_lighten;
+        preview_previous_lighten = preview_current_lighten;
+        preview_current_lighten = tmp_lighten;
+        preview_previous_lighten_planes = motion_frame_count ? preview_current_lighten_planes : 0;
+        preview_current_lighten_planes = preview_lighten_page_planes[page];
+        if (preview_current_lighten_planes) {
+            for (p = 0; p < 4u; ++p) {
+                if (preview_current_lighten_planes & (1u << p)) {
+                    memcpy(preview_current_lighten[p],
+                           preview_lighten_page[page][p],
+                           sizeof preview_current_lighten[p]);
+                }
+            }
+        }
 
         preview_backdrop_x = backdrop_x;
         preview_backdrop_y = backdrop_y;
@@ -1104,7 +1379,7 @@ void dos_video_idle(void)
 
     /* Avoid PIT latch port I/O & cli/sti spam between timer interrupts. */
     irq = hw_irq8_count();
-    if (irq == last_idle_irq && !dos_ega_dirty) return;
+    if (irq == last_idle_irq && !dos_ega_dirty && !dos_hud_dirty) return;
     last_idle_irq = irq;
 
     now = hw_read_pit_ticks();

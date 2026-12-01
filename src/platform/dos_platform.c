@@ -128,6 +128,9 @@ void setvect(int interruptno, void (*isr)(void))
     flags = hw_save_flags();
     hw_cli();
     vectors[interruptno] = isr ? isr : bios_noop;
+    if (interruptno == 9) {
+        hw_set_kbd_hook(isr != NULL && isr != bios_chain_int9);
+    }
     hw_restore_flags(flags);
 }
 

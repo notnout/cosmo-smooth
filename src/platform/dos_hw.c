@@ -18,6 +18,7 @@ typedef void (__interrupt __far *watcom_isr_t)(void);
 static watcom_isr_t orig_int8;
 static watcom_isr_t orig_int9;
 static int irqs_installed;
+static int kbd_hooked;
 
 static dos_irq_callback user_int8_cb;
 static dos_irq_callback user_int9_cb;
@@ -30,6 +31,68 @@ static volatile uint32_t pit0_period = 65536u;
 static volatile uint32_t pit_irq_count;
 static volatile uint64_t pit_ticks_total;
 static volatile uint64_t last_monotonic_ticks;
+
+/*
+ * Private 8 KB DGROUP stack for hardware ISRs.
+ *
+ * Under CauseWay/DPMI, when an IRQ fires during a real-mode DOS/BIOS call
+ * (e.g. INT 21h file I/O), the extender invokes the protected-mode ISR on a
+ * small internal stack selector (SS != DS). Switching SS:ESP to this locked
+ * DGROUP stack guarantees SS == DS and ample stack space for all C callbacks.
+ */
+#define ISR_STACK_BYTES 8192u
+static uint8_t  isr_stack[ISR_STACK_BYTES];
+static uint32_t isr_saved_esp;
+static uint16_t isr_saved_ss;
+
+static void hw_call_on_stack(dos_irq_callback fn, void *stack_top,
+                             uint16_t *saved_ss_ptr, uint32_t *saved_esp_ptr);
+#pragma aux hw_call_on_stack = \
+    "mov word ptr [ebx], ss"   \
+    "mov dword ptr [ecx], esp" \
+    "push ds"                  \
+    "pop ss"                   \
+    "mov esp, edx"             \
+    "push ebx"                 \
+    "push ecx"                 \
+    "call eax"                 \
+    "pop ecx"                  \
+    "pop ebx"                  \
+    "mov ss, word ptr [ebx]"   \
+    "mov esp, dword ptr [ecx]" \
+    parm [eax] [edx] [ebx] [ecx] \
+    modify [eax ebx ecx edx esi edi];
+
+static void dpmi_lock_region(const void *addr, uint32_t size)
+{
+    union REGS r;
+    uint32_t lin = (uint32_t)addr;
+    if (!size) return;
+    r.w.ax = 0x0600;
+    r.w.bx = (uint16_t)(lin >> 16);
+    r.w.cx = (uint16_t)(lin & 0xFFFFu);
+    r.w.si = (uint16_t)(size >> 16);
+    r.w.di = (uint16_t)(size & 0xFFFFu);
+    int386(0x31, &r, &r);
+}
+
+/*
+ * Emulate the 18.2 Hz BIOS timer tick directly in protected mode instead of
+ * bouncing CauseWay through real mode via _chain_intr(orig_int8) while PIT0
+ * is firing at 560 Hz.
+ */
+static void tick_bios_clock_18hz(void)
+{
+    volatile uint32_t *bda_ticks = (volatile uint32_t *)0x046CUL;
+    volatile uint8_t  *bda_midnight = (volatile uint8_t *)0x0470UL;
+    uint32_t t = *bda_ticks + 1u;
+    if (t >= 0x001800B0UL) {
+        t = 0u;
+        *bda_midnight = 1u;
+    }
+    *bda_ticks = t;
+    outp(0x0020, 0x20);
+}
 
 /* Inline helpers for saving/restoring EFLAGS (specifically IF). */
 uint32_t watcom_pushf_read(void);
@@ -96,56 +159,93 @@ uint8_t *hw_vga_framebuffer(void)
 
 static void __interrupt __far hw_int8_isr(void)
 {
-    isr_depth++;
     pit_irq_count++;
     pit_ticks_total += pit0_period;
     chain_int8_flag = 0;
 
     if (user_int8_cb) {
-        user_int8_cb();
-        if (chain_int8_flag) {
+        if (isr_depth == 0) {
+            isr_depth = 1;
+            hw_call_on_stack(user_int8_cb, isr_stack + ISR_STACK_BYTES,
+                             &isr_saved_ss, &isr_saved_esp);
+            isr_depth = 0;
+        } else {
+            isr_depth++;
+            user_int8_cb();
             isr_depth--;
-            _chain_intr(orig_int8);
         }
-        isr_depth--;
+        if (chain_int8_flag) {
+            tick_bios_clock_18hz();
+        }
         return;
     }
 
-    isr_depth--;
-    _chain_intr(orig_int8);
+    tick_bios_clock_18hz();
 }
 
 static void __interrupt __far hw_int9_isr(void)
 {
-    isr_depth++;
     chain_int9_flag = 0;
 
     if (user_int9_cb) {
-        user_int9_cb();
-        if (chain_int9_flag) {
+        if (isr_depth == 0) {
+            isr_depth = 1;
+            hw_call_on_stack(user_int9_cb, isr_stack + ISR_STACK_BYTES,
+                             &isr_saved_ss, &isr_saved_esp);
+            isr_depth = 0;
+        } else {
+            isr_depth++;
+            user_int9_cb();
             isr_depth--;
+        }
+        if (chain_int9_flag) {
             _chain_intr(orig_int9);
         }
-        isr_depth--;
         return;
     }
 
-    isr_depth--;
     _chain_intr(orig_int9);
+}
+
+static void hw_isr_code_end(void)
+{
 }
 
 void hw_install_irqs(dos_irq_callback timer_cb, dos_irq_callback kbd_cb)
 {
     if (irqs_installed) return;
+    /* Lock ISR stack, state, and handlers in DPMI memory so IRQs never fault. */
+    dpmi_lock_region(isr_stack, sizeof isr_stack);
+    dpmi_lock_region((const void *)&orig_int8,
+                     (uint32_t)((const uint8_t *)&isr_saved_ss - (const uint8_t *)&orig_int8) + sizeof isr_saved_ss);
+    dpmi_lock_region((const void *)hw_int8_isr,
+                     (uint32_t)((const uint8_t *)hw_isr_code_end - (const uint8_t *)hw_int8_isr));
+
     _disable();
     user_int8_cb = timer_cb;
     user_int9_cb = kbd_cb;
     orig_int8 = _dos_getvect(8);
     orig_int9 = _dos_getvect(9);
     _dos_setvect(8, hw_int8_isr);
-    _dos_setvect(9, hw_int9_isr);
+    kbd_hooked = 0;
     irqs_installed = 1;
     _enable();
+}
+
+void hw_set_kbd_hook(int enabled)
+{
+    uint32_t flags;
+    if (!irqs_installed) return;
+    flags = watcom_pushf_read();
+    _disable();
+    if (enabled && !kbd_hooked) {
+        _dos_setvect(9, hw_int9_isr);
+        kbd_hooked = 1;
+    } else if (!enabled && kbd_hooked) {
+        _dos_setvect(9, orig_int9);
+        kbd_hooked = 0;
+    }
+    watcom_popf_write(flags);
 }
 
 void hw_restore_irqs(void)
@@ -169,7 +269,10 @@ void hw_restore_irqs(void)
         }
     }
     _dos_setvect(8, orig_int8);
-    _dos_setvect(9, orig_int9);
+    if (kbd_hooked) {
+        _dos_setvect(9, orig_int9);
+        kbd_hooked = 0;
+    }
     user_int8_cb = NULL;
     user_int9_cb = NULL;
     irqs_installed = 0;

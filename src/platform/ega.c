@@ -199,8 +199,26 @@ void ega_write(uint32_t addr, uint8_t value)
     uint8_t write_mode = (uint8_t)(ega.mode & 0x03);
     uint8_t fn = (uint8_t)((ega.data_rotate >> 3) & 0x03);
     uint8_t rot = (uint8_t)(ega.data_rotate & 0x07);
+    int active_write = 0;
 
     addr &= (EGA_PLANE_SIZE - 1);
+
+    /*
+     * Normal double-buffered gameplay always renders to the hidden back page
+     * and flips with SelectActivePage(). Any write directly into the world
+     * region (rows 0..151) of the currently displayed page is an in-place
+     * textbox, dialog, spinner, or menu -- bake smooth sprites into the
+     * active page BEFORE writing and drop stale motion interpolation so the
+     * live EGA screen is always shown immediately.
+     */
+    if (addr >= ega.display_start && addr < (uint32_t)ega.display_start + EGA_PAGE_BYTES) {
+        active_write = 1;
+        if (addr - ega.display_start < 152u * 40u) {
+            dos_video_on_active_world_write();
+        } else {
+            dos_hud_dirty = 1;
+        }
+    }
 
     for (int p = 0; p < EGA_PLANES; p++) {
         uint8_t data;
@@ -238,7 +256,7 @@ void ega_write(uint32_t addr, uint8_t value)
 
         ega.vram[p][addr] = result;
     }
-    if (addr >= ega.display_start && addr < (uint32_t)ega.display_start + EGA_PAGE_BYTES) {
+    if (active_write) {
         dos_ega_dirty = 1;
     } else if (addr >= 0xA300u && addr < 0xA300u + 5760u) {
         dos_backdrop_dirty = 1;

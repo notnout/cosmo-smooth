@@ -44,9 +44,35 @@ jobs:
             ATTRIBUTION.md
             README.md
 
+  test-compositor:
+    name: Compositor Regression Tests (ASan + UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and run smooth compositor tests
+        run: |
+          cc -std=c99 -Wall -Wextra -Werror -fsanitize=address,undefined -g \
+            -Iinclude -Isrc/platform -Isrc/game \
+            -c tests/test_smooth.c -o /tmp/ts_main.o
+          cc -std=c99 -Wall -Wextra -Werror -fsanitize=address,undefined -g \
+            -Iinclude -Isrc/platform \
+            -c src/platform/ega.c -o /tmp/ts_ega.o
+          cc -std=c99 -Wall -Wextra -Werror -fsanitize=address,undefined -g \
+            -Iinclude -Isrc/platform \
+            -c src/platform/dos_video.c -o /tmp/ts_video.o
+          cc -std=c99 -w -fsanitize=address,undefined -g \
+            -Iinclude -Isrc/platform -Isrc/game -DEPISODE=1 \
+            -include include/cosmo/dos_compat.h \
+            -c src/platform/lowlevel_ega.c -o /tmp/ts_lowlevel.o
+          cc -fsanitize=address,undefined -g \
+            /tmp/ts_main.o /tmp/ts_ega.o /tmp/ts_video.o /tmp/ts_lowlevel.o \
+            -lm -o /tmp/test_smooth
+          /tmp/test_smooth
+
   release:
     name: Publish GitHub Release
-    needs: build-dos32
+    needs: [build-dos32, test-compositor]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

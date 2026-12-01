@@ -43,7 +43,7 @@ set "PATH=%HOST_BIN%;%WATCOM%\binw;%PATH%"
 set "INCLUDE=%WATCOM%\h"
 set "EDPATH=%WATCOM%\eddat"
 
-set "COMMON_FLAGS=-bt=dos -mf -5r -ox -za99 -zq -i=%ROOT%\include -i=%ROOT%\src\game -i=%WATCOM%\h"
+set "COMMON_FLAGS=-bt=dos -mf -5r -ox -s -za99 -zq -i=%ROOT%\include -i=%ROOT%\src\game -i=%WATCOM%\h"
 
 echo === Compiling 32-bit DOS platform layer (Windows -^> DOS32) ===
 wcc386 %COMMON_FLAGS% -w3 -we -fo="%BUILD%\dos_hw.obj"       "%ROOT%\src\platform\dos_hw.c"       || exit /b 1

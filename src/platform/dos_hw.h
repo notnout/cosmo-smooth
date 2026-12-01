@@ -20,6 +20,7 @@ void     hw_vga_set_dac(uint8_t index, uint8_t r6, uint8_t g6, uint8_t b6);
 uint8_t *hw_vga_framebuffer(void);
 
 void     hw_install_irqs(dos_irq_callback timer_cb, dos_irq_callback kbd_cb);
+void     hw_set_kbd_hook(int enabled);
 void     hw_restore_irqs(void);
 void     hw_request_chain_int8(void);
 void     hw_request_chain_int9(void);

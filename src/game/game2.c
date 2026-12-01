@@ -465,7 +465,7 @@ Handle global changes to the music state. [ID_SD, SD_SetMusicMode()]
 */
 static bool SetMusicState(bool state)
 {
-    volatile bool found;  /* Force compiler *not* to use a register var */
+    volatile bool found = false;  /* Force compiler *not* to use a register var */
 
     FadeOutAdLibPlayback();
 
@@ -1507,9 +1507,10 @@ FILE *GroupEntryFp(char *entry_name)
     int i;
     bool found;
 
-    /* Make an uppercased copy of the entry name as recklessly as possible */
+    /* Make an uppercased copy of the entry name safely without overreading */
     for (i = 0; i < 19; i++) {
         name[i] = *(entry_name + i);
+        if (name[i] == '\0') break;
     }
     name[19] = '\0';
     strupr(name);
@@ -1524,8 +1525,7 @@ FILE *GroupEntryFp(char *entry_name)
     found = false;
     fread(header, 1, 960, fp);
 
-    /* Final iteration, if reached, will cause a read out of bounds */
-    for (i = 0; i < 980; i += 20) {
+    for (i = 0; i < 960; i += 20) {
         if (header[i] == '\0') break;  /* no more entries */
 
         if (strncmp(header + i, name, 11) == 0) {
@@ -1543,8 +1543,7 @@ FILE *GroupEntryFp(char *entry_name)
         fp = fopen(volGroupFilename, "rb");
         fread(header, 1, 960, fp);
 
-        /* Final iteration, if reached, will cause a read out of bounds */
-        for (i = 0; i < 980; i += 20) {
+        for (i = 0; i < 960; i += 20) {
             if (header[i] == '\0') break;  /* no more entries */
 
             if (strncmp(header + i, name, 11) == 0) {

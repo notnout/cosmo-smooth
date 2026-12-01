@@ -1269,7 +1269,7 @@ void DrawSprite(word sprite_type, word frame, word x_origin, word y_origin, word
     word height, width;
     word offset;
     byte *src;
-    DrawFunction drawfn;
+    DrawFunction drawfn = DrawSpriteTile;
 
     EGA_MODE_DEFAULT();
 
@@ -1399,7 +1399,7 @@ void DrawPlayer(byte frame, word x_origin, word y_origin, word mode)
     word height, width;
     word offset;
     byte *src;
-    DrawFunction drawfn;
+    DrawFunction drawfn = DrawSpriteTile;
 
     EGA_MODE_DEFAULT();
 

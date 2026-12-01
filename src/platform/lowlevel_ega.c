@@ -118,17 +118,29 @@ static bool is_backdrop_tile(unsigned address)
 }
 
 static void mark_preview_tile(unsigned x, unsigned y, const byte *pixels,
-                              bool flipped)
+                              bool flipped, bool additive)
 {
     for (unsigned row = 0; row < 8; ++row) {
         uint8_t *mask = video_preview_mask_row(draw_page_number, y + row);
+        const byte *tile = pixels ? pixels + (flipped ? 7 - row : row) * 5 : NULL;
+        uint8_t opaque = tile ? (uint8_t)~tile[0] : 0xff;
         if (!mask || x >= EGA_WIDE_FIRST_COLUMN + EGA_WIDE_COLS) return;
-        uint8_t opaque = pixels ? (uint8_t)~pixels[(flipped ? 7 - row : row) * 5] : 0xff;
         mask[x] |= opaque;
+        video_preview_clear_lighten(draw_page_number, x, y + row, opaque);
         if (preview_player_drawn)
             video_preview_player_occlude(draw_page_number, x, y + row, opaque);
         if (preview_star_drawn)
             video_preview_star_occlude(draw_page_number, x, y + row, opaque);
+        if (additive && tile && tile[0] && (preview_player_drawn || preview_star_drawn)) {
+            uint8_t m = tile[0];
+            uint8_t p0 = (uint8_t)(m & tile[1]);
+            uint8_t p1 = (uint8_t)(m & tile[2]);
+            uint8_t p2 = (uint8_t)(m & tile[3]);
+            uint8_t p3 = (uint8_t)(m & tile[4]);
+            if (p0 | p1 | p2 | p3) {
+                video_preview_additive(draw_page_number, x, y + row, p0, p1, p2, p3);
+            }
+        }
     }
 }
 
@@ -185,7 +197,8 @@ static bool draw_wide_sprite(const byte *src, word x, word y, word mode)
     size_t offset;
     if (!wide_tile_target(x, y, &offset))
         return x >= EGA_SCREEN_W / 8 && video_is_widescreen();
-    mark_preview_tile(x, y * 8u, src, mode == DRAW_MODE_FLIPPED);
+    mark_preview_tile(x, y * 8u, src, mode == DRAW_MODE_FLIPPED,
+                      mode == DRAW_MODE_NORMAL || mode == DRAW_MODE_FLIPPED);
     ega_wide_terrain *page = &ega_wide_pages[draw_page_number];
     for (unsigned row = 0; row < 8; ++row) {
         unsigned source_row = mode == DRAW_MODE_FLIPPED ? 7 - row : row;
@@ -210,7 +223,6 @@ static bool lighten_wide_tile(word x, word y, unsigned mask, bool grow, bool shr
     size_t offset;
     if (!wide_tile_target(x, y, &offset))
         return x >= EGA_SCREEN_W / 8 && video_is_widescreen();
-    mark_preview_tile(x, y * 8u, NULL, false);
     uint8_t *intensity = ega_wide_pages[draw_page_number].planes[3];
     for (unsigned row = 0; row < 8; ++row) {
         intensity[offset + row * EGA_WIDE_COLS] |= (uint8_t)mask;
@@ -266,8 +278,11 @@ void DrawSolidTile(word src_offset, word dst_offset)
     dword dst = draw_page_base + dst_offset;
 
     for (int row = 0; row < 8; row++) {
-        uint8_t *mask = video_preview_mask_row(draw_page_number, dst_offset / 40u + row);
-        if (mask) mask[dst_offset % 40u] = is_backdrop_tile(src) ? 0 : 0xff;
+        unsigned y = dst_offset / 40u + (unsigned)row;
+        unsigned x = dst_offset % 40u;
+        uint8_t *mask = video_preview_mask_row(draw_page_number, y);
+        if (mask) mask[x] = is_backdrop_tile(src) ? 0 : 0xff;
+        video_preview_clear_lighten(draw_page_number, x, y, 0xff);
         ega_write(dst, ega_read(src));
         src++;
         dst += 40;
@@ -277,13 +292,14 @@ void DrawSolidTile(word src_offset, word dst_offset)
 void DrawSpriteTileTranslucent(byte *src, word x, word y)
 {
     if (draw_wide_sprite(src, x, y, DRAW_MODE_TRANSLUCENT)) return;
-    mark_preview_tile(x, y * 8u, src, false);
     dword dst = draw_page_base + x + (dword)y * 320;
 
     ega_out_byte(EGA_PORT_SEQ_INDEX, 0x02);
 
     for (int row = 0; row < 8; row++) {
-        ega_out_word(EGA_PORT_GC_INDEX, (uint16_t)((~(*src) << 8) | 0x08));
+        uint8_t bits = (uint8_t)~(*src);
+        video_preview_lighten(draw_page_number, x, (unsigned)y * 8u + (unsigned)row, bits);
+        ega_out_word(EGA_PORT_GC_INDEX, (uint16_t)(((unsigned)bits << 8) | 0x08));
         ega_out_byte(EGA_PORT_SEQ_DATA, 0x08);
 
         (void)ega_read(dst);   /* loads the latches */
@@ -297,13 +313,13 @@ void DrawSpriteTileTranslucent(byte *src, word x, word y)
 void LightenScreenTileWest(word x, word y)
 {
     if (lighten_wide_tile(x, y, 0x01, true, false)) return;
-    mark_preview_tile(x, y * 8u, NULL, false);
     dword dst = draw_page_base + x + yOffsetTable[y];
     byte mask = 0x01;
 
     ega_out_byte(EGA_PORT_SEQ_DATA, 0x08);
 
     for (int row = 0; row < 8; row++) {
+        video_preview_lighten(draw_page_number, x, (unsigned)y * 8u + (unsigned)row, mask);
         ega_out_word(EGA_PORT_GC_INDEX, (uint16_t)((mask << 8) | 0x08));
 
         (void)ega_read(dst);
@@ -317,13 +333,13 @@ void LightenScreenTileWest(word x, word y)
 void LightenScreenTile(word x, word y)
 {
     if (lighten_wide_tile(x, y, 0xff, false, false)) return;
-    mark_preview_tile(x, y * 8u, NULL, false);
     dword dst = draw_page_base + x + yOffsetTable[y];
 
     ega_out_word(EGA_PORT_GC_INDEX, (0xFF << 8) | 0x08);  /* EGA_BIT_MASK_DEFAULT */
     ega_out_byte(EGA_PORT_SEQ_DATA, 0x08);
 
     for (int row = 0; row < 8; row++) {
+        video_preview_lighten(draw_page_number, x, (unsigned)y * 8u + (unsigned)row, 0xFF);
         ega_write(dst, 0xFF);
         dst += 40;
     }
@@ -332,13 +348,13 @@ void LightenScreenTile(word x, word y)
 void LightenScreenTileEast(word x, word y)
 {
     if (lighten_wide_tile(x, y, 0x80, false, true)) return;
-    mark_preview_tile(x, y * 8u, NULL, false);
     dword dst = draw_page_base + x + yOffsetTable[y];
     byte mask = 0x80;
 
     ega_out_byte(EGA_PORT_SEQ_INDEX, 0x02);
 
     for (int row = 0; row < 8; row++) {
+        video_preview_lighten(draw_page_number, x, (unsigned)y * 8u + (unsigned)row, mask);
         ega_out_word(EGA_PORT_GC_INDEX, (uint16_t)((mask << 8) | 0x08));
 
         (void)ega_read(dst);
@@ -357,7 +373,7 @@ void LightenScreenTileEast(word x, word y)
 void DrawSpriteTile(byte *src, word x, word y)
 {
     if (draw_wide_sprite(src, x, y, DRAW_MODE_NORMAL)) return;
-    mark_preview_tile(x, y * 8u, src, false);
+    mark_preview_tile(x, y * 8u, src, false, true);
     dword dst = draw_page_base + x + yOffsetTable[y];
 
     for (int plane = 0; plane < 4; plane++) {
@@ -381,7 +397,7 @@ void DrawSpriteTile(byte *src, word x, word y)
 
 void DrawMaskedTile(byte *src, word x, word y)
 {
-    mark_preview_tile(x, y * 8u, src - 16000, false);
+    mark_preview_tile(x, y * 8u, src - 16000, false, true);
     dword dst = draw_page_base + x + yOffsetTable[y];
 
     ega_out_word(EGA_PORT_GC_INDEX, (0x00 << 8) | 0x05);  /* EGA_MODE_DEFAULT */
@@ -412,7 +428,7 @@ void DrawMaskedTile(byte *src, word x, word y)
 void DrawSpriteTileFlipped(byte *src, word x, word y)
 {
     if (draw_wide_sprite(src, x, y, DRAW_MODE_FLIPPED)) return;
-    mark_preview_tile(x, y * 8u, src, true);
+    mark_preview_tile(x, y * 8u, src, true, true);
     dword dst = draw_page_base + x + yOffsetTable[y];
 
     for (int plane = 0; plane < 4; plane++) {
@@ -437,7 +453,7 @@ void DrawSpriteTileFlipped(byte *src, word x, word y)
 void DrawSpriteTileWhite(byte *src, word x, word y)
 {
     if (draw_wide_sprite(src, x, y, DRAW_MODE_WHITE)) return;
-    mark_preview_tile(x, y * 8u, src, false);
+    mark_preview_tile(x, y * 8u, src, false, false);
     dword dst = draw_page_base + x + yOffsetTable[y];
 
     ega_out_byte(EGA_PORT_SEQ_DATA, 0x0F);

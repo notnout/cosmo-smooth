@@ -57,9 +57,10 @@ export EDPATH="$WATCOM/eddat"
 # -mf     : flat 32-bit memory model
 # -5r     : Pentium register calling convention
 # -ox     : full optimization
+# -s      : disable stack-limit probes (__CHK) so ISRs can use a private stack
 # -za99   : C99 mode (stdint.h, stdbool.h)
 COMMON_FLAGS=(
-    -bt=dos -mf -5r -ox -za99 -zq
+    -bt=dos -mf -5r -ox -s -za99 -zq
     -i="$ROOT/include"
     -i="$ROOT/src/game"
     -i="$WATCOM/h"
