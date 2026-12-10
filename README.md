@@ -27,6 +27,8 @@ The original 1992 EGA game scrolls in chunky 8-pixel tile jumps at ~10.8 FPS. `c
 - Authentic hardware AdLib (OPL2) music, PC speaker SFX, and VGA DAC palette fades/flashes
 - Self-contained 32-bit protected-mode executables (CauseWay extender stubbed in — no external `DOS4GW.EXE` or `CWSDPMI.EXE` required)
 
+_Note: Heavily AI-assisted build_
+
 ---
 
 ## Quick Start (Prebuilt Open-Source EXEs Included)
